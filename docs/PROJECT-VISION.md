@@ -46,3 +46,4 @@ C# Windows 데스크톱 앱을 실행하면:
 | 04 | 2026-03-30 | ✅ 일치 | CLAUDE.md 최적화, MVVM/크롤러 컨벤션 확립 |
 | 06 | 2026-03-30 | ✅ 일치 | 8 엔티티, 5 크롤러, MVVM 화면 5개 설계 |
 | 07 | 2026-03-30 | ✅ 일치 | WPF 디자인 시스템 + 4 Views + 5 ViewModels 구현 |
+| 08 | 2026-03-30 | ✅ 일치 | 5 크롤러 + Orchestrator + GeocodingService + DocxExport 구현 |

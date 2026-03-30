@@ -15,6 +15,8 @@ public partial class ExportViewModel : ObservableObject
     [ObservableProperty]
     private string _exportStatus = string.Empty;
 
+    public event Action<string>? ExportRequested;
+
     [RelayCommand]
     private void BrowseOutputPath()
     {
@@ -42,8 +44,8 @@ public partial class ExportViewModel : ObservableObject
 
         try
         {
-            // DocxExportService.ExportAsync() 호출 예정
-            await Task.Delay(100); // placeholder
+            ExportRequested?.Invoke(OutputPath);
+            await Task.Delay(500);
             ExportStatus = "내보내기 완료!";
         }
         catch (Exception ex)

@@ -45,6 +45,13 @@
                 </StackPanel>
             </Border>
 
+            <!-- 검증 메시지 -->
+            <TextBlock Text="{Binding ValidationMessage}"
+                       Foreground="{StaticResource ErrorBrush}"
+                       Style="{StaticResource Body}"
+                       Margin="0,0,0,8"
+                       Visibility="{Binding ValidationMessage, Converter={StaticResource StringToVisibility}}" />
+
             <!-- 수집 시작 버튼 -->
             <Button Content="수집 시작"
                     Command="{Binding StartCollectionCommand}"

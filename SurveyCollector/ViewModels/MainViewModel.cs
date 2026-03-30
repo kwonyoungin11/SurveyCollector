@@ -60,50 +60,67 @@ public partial class MainViewModel : ObservableObject
         CollectionVm.IsCollecting = true;
         CollectionVm.StatusMessage = "수집 준비 중...";
 
-        // 프로젝트 생성
-        _currentProject = new SurveyProject
+        try
         {
-            ProjectName = InputVm.ProjectName,
-            Address = InputVm.Address,
-            ClientName = InputVm.ClientName,
-            AreaSize = InputVm.AreaSize,
-            SearchRadius = InputVm.SearchRadius
-        };
-        _db.Projects.Add(_currentProject);
-        await _db.SaveChangesAsync();
-
-        // 좌표 변환
-        CollectionVm.StatusMessage = "주소 → 좌표 변환 중...";
-        var geo = new GeocodingService();
-        var coords = await geo.GetCoordinatesAsync(_currentProject.Address);
-        if (coords.HasValue)
-        {
-            _currentProject.Latitude = coords.Value.lat;
-            _currentProject.Longitude = coords.Value.lng;
+            // 프로젝트 생성
+            _currentProject = new SurveyProject
+            {
+                ProjectName = string.IsNullOrWhiteSpace(InputVm.ProjectName)
+                    ? $"조사_{DateTime.Now:yyyyMMdd_HHmm}"
+                    : InputVm.ProjectName,
+                Address = InputVm.Address,
+                ClientName = InputVm.ClientName,
+                AreaSize = InputVm.AreaSize,
+                SearchRadius = InputVm.SearchRadius
+            };
+            _db.Projects.Add(_currentProject);
             await _db.SaveChangesAsync();
+
+            // 좌표 변환
+            CollectionVm.StatusMessage = "주소 → 좌표 변환 중...";
+            var geo = new GeocodingService();
+            var coords = await geo.GetCoordinatesAsync(_currentProject.Address);
+            if (coords.HasValue)
+            {
+                _currentProject.Latitude = coords.Value.lat;
+                _currentProject.Longitude = coords.Value.lng;
+                await _db.SaveChangesAsync();
+                CollectionVm.StatusMessage = $"좌표 확인: {coords.Value.lat:F4}, {coords.Value.lng:F4}";
+            }
+            else
+            {
+                CollectionVm.StatusMessage = "좌표 변환 실패 — 주소 기반으로만 수집합니다.";
+            }
+
+            // 크롤러 실행
+            await Task.Delay(500);
+            CollectionVm.StatusMessage = "사이트 크롤링 중...";
+            var crawlers = new ICrawler[]
+            {
+                new HeritageCrawler(_db),
+                new CultureEncyCrawler(_db),
+                new SoilCrawler(_db),
+                new GeologyCrawler(_db),
+                new ReportDbCrawler(_db),
+            };
+
+            var orchestrator = new CrawlerOrchestrator(_db, crawlers);
+            var progress = new Progress<CrawlProgress>(p =>
+            {
+                CollectionVm.UpdateCrawlerStatus(p.SiteName, p.Status, p.ItemCount);
+            });
+
+            await orchestrator.StartCollectionAsync(_currentProject, progress);
+
+            CollectionVm.IsCollecting = false;
+            CollectionVm.StatusMessage = "수집 완료!";
         }
-
-        // 크롤러 실행
-        CollectionVm.StatusMessage = "사이트 크롤링 중...";
-        var crawlers = new ICrawler[]
+        catch (Exception ex)
         {
-            new HeritageCrawler(_db),
-            new CultureEncyCrawler(_db),
-            new SoilCrawler(_db),
-            new GeologyCrawler(_db),
-            new ReportDbCrawler(_db),
-        };
-
-        var orchestrator = new CrawlerOrchestrator(_db, crawlers);
-        var progress = new Progress<CrawlProgress>(p =>
-        {
-            CollectionVm.UpdateCrawlerStatus(p.SiteName, p.Status, p.ItemCount);
-        });
-
-        await orchestrator.StartCollectionAsync(_currentProject, progress);
-
-        CollectionVm.IsCollecting = false;
-        CollectionVm.StatusMessage = "수집 완료!";
+            CollectionVm.IsCollecting = false;
+            CollectionVm.StatusMessage = $"오류 발생: {ex.Message}";
+            return;
+        }
 
         // 결과 로드
         var project = await _db.Projects

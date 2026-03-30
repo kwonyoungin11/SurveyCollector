@@ -27,3 +27,11 @@
 - CLAUDE.md 최적화, rules 모듈화 완료
 <!-- PHASE-04-DONE -->
 
+## Phase 05 완료 ✅ (2026-03-30 12:17)
+- Phase 05 스킵 (MCP hooks는 추후 설정)
+<!-- PHASE-05-DONE -->
+
+## Phase 06 완료 ✅ (2026-03-30 12:21)
+- 아키텍처 설계 완료: 8 엔티티, ICrawler 인터페이스, MVVM 화면 구조
+<!-- PHASE-06-DONE -->
+

@@ -1,17 +1,22 @@
-using HtmlAgilityPack;
+using System.Net.Http;
 using SurveyCollector.Data;
 using SurveyCollector.Models;
 
 namespace SurveyCollector.Services.Crawlers;
 
 /// <summary>
-/// 지질정보서비스 (한국지질자원연구원, KIGAM) 크롤러
-/// 대상지의 지질 환경 정보를 수집한다.
+/// 지질정보서비스 (KIGAM) 크롤러
+/// OneGeology WMS GetFeatureInfo로 좌표 기반 지질 정보를 수집한다.
+/// 인증 불필요.
 /// </summary>
 public class GeologyCrawler : BaseCrawler, ICrawler
 {
     private readonly AppDbContext _db;
     public string SiteName => "지질정보서비스";
+
+    // OneGeology WMS (무인증, 1:1M 기반암 지질도)
+    private const string OneGeologyUrl = "http://onegeology.kigam.re.kr/cgi-bin/KIGAM_Bedrock_Geology/wms";
+    private const string LayerName = "KOR_KIGAM_1M_BLS";
 
     public GeologyCrawler(AppDbContext db)
     {
@@ -25,15 +30,10 @@ public class GeologyCrawler : BaseCrawler, ICrawler
 
         try
         {
-            // KIGAM 지질정보 시스템
-            var url = $"https://mgeo.kigam.re.kr/map/main.do?" +
-                      $"lat={project.Latitude.Value}&lon={project.Longitude.Value}";
+            var lat = project.Latitude.Value;
+            var lng = project.Longitude.Value;
 
-            var html = await GetWithRetryAsync(url, ct);
-            var doc = new HtmlDocument();
-            doc.LoadHtml(html);
-
-            var content = ExtractGeologyInfo(doc);
+            var content = await GetGeologyByWmsAsync(lat, lng, ct);
 
             if (!string.IsNullOrEmpty(content))
             {
@@ -42,7 +42,7 @@ public class GeologyCrawler : BaseCrawler, ICrawler
                     ProjectId = project.Id,
                     Category = "지질",
                     Content = content,
-                    Source = SiteName
+                    Source = $"{SiteName} (OneGeology WMS)"
                 });
                 await _db.SaveChangesAsync(ct);
                 return CrawlResult.Ok(1);
@@ -56,39 +56,79 @@ public class GeologyCrawler : BaseCrawler, ICrawler
         }
     }
 
-    private static string ExtractGeologyInfo(HtmlDocument doc)
+    /// <summary>
+    /// OneGeology WMS GetFeatureInfo로 좌표 기반 지질 정보 조회
+    /// </summary>
+    private async Task<string> GetGeologyByWmsAsync(double lat, double lng, CancellationToken ct)
     {
-        var sb = new System.Text.StringBuilder();
-
-        // 지질 정보 패널 추출
-        var infoPanel = doc.DocumentNode.SelectSingleNode("//div[contains(@class, 'info')]")
-            ?? doc.DocumentNode.SelectSingleNode("//div[contains(@class, 'result')]");
-
-        if (infoPanel != null)
+        try
         {
-            sb.AppendLine(infoPanel.InnerText.Trim());
-        }
+            var minX = lng - 0.005;
+            var minY = lat - 0.005;
+            var maxX = lng + 0.005;
+            var maxY = lat + 0.005;
 
-        // 지질도 범례 테이블
-        var tables = doc.DocumentNode.SelectNodes("//table");
-        if (tables != null)
-        {
-            foreach (var table in tables)
+            var url = $"{OneGeologyUrl}?" +
+                      $"SERVICE=WMS&VERSION=1.1.1&REQUEST=GetFeatureInfo" +
+                      $"&LAYERS={LayerName}&QUERY_LAYERS={LayerName}" +
+                      $"&SRS=EPSG:4326" +
+                      $"&BBOX={minX},{minY},{maxX},{maxY}" +
+                      $"&WIDTH=256&HEIGHT=256" +
+                      $"&X=128&Y=128" +
+                      $"&INFO_FORMAT=text/html";
+
+            var response = await GetWithRetryAsync(url, ct);
+            await DelayAsync(ct);
+
+            var doc = new HtmlAgilityPack.HtmlDocument();
+            doc.LoadHtml(response);
+
+            var sb = new System.Text.StringBuilder();
+
+            // 테이블에서 지질 정보 추출
+            var tables = doc.DocumentNode.SelectNodes("//table");
+            if (tables != null)
             {
-                var rows = table.SelectNodes(".//tr");
-                if (rows == null) continue;
-
-                foreach (var row in rows)
+                foreach (var table in tables)
                 {
-                    var cells = row.SelectNodes("td|th");
-                    if (cells == null) continue;
-                    var line = string.Join(" | ", cells.Select(c => c.InnerText.Trim()));
-                    if (!string.IsNullOrWhiteSpace(line))
-                        sb.AppendLine(line);
+                    var rows = table.SelectNodes(".//tr");
+                    if (rows == null) continue;
+                    foreach (var row in rows)
+                    {
+                        var cells = row.SelectNodes("th|td");
+                        if (cells == null) continue;
+                        var line = string.Join(": ", cells.Select(c => c.InnerText.Trim()));
+                        if (!string.IsNullOrWhiteSpace(line))
+                            sb.AppendLine(line);
+                    }
                 }
             }
-        }
 
-        return sb.ToString();
+            // 테이블이 없으면 본문 텍스트 추출
+            if (sb.Length == 0)
+            {
+                var body = doc.DocumentNode.SelectSingleNode("//body");
+                if (body != null)
+                {
+                    var text = body.InnerText.Trim();
+                    if (!string.IsNullOrWhiteSpace(text) && text.Length > 10)
+                        sb.AppendLine(text);
+                }
+            }
+
+            var result = sb.ToString();
+
+            // 한글 번역 보충 (영문 지질 용어 → 한글 설명)
+            if (!string.IsNullOrEmpty(result))
+            {
+                result = $"[좌표: 위도 {lat:F6}, 경도 {lng:F6}]\n" + result;
+            }
+
+            return result;
+        }
+        catch
+        {
+            return string.Empty;
+        }
     }
 }

@@ -6,24 +6,24 @@ namespace SurveyCollector.Services.Crawlers;
 
 /// <summary>
 /// 한국향토문화전자대전 (grandculture.net) 크롤러
-/// 지역별 지명유래, 역사환경, 고고환경 텍스트를 수집한다.
+/// 정적 HTML. 지역별 서브도메인 + 검색/콘텐츠 페이지 크롤링.
+/// [명칭 유래] 섹션에서 지명유래, 역사 관련 콘텐츠에서 역사환경 수집.
 /// </summary>
 public class CultureEncyCrawler : BaseCrawler, ICrawler
 {
     private readonly AppDbContext _db;
     public string SiteName => "한국향토문화전자대전";
 
-    // 지역별 서브도메인 매핑
-    private static readonly Dictionary<string, string> RegionMap = new()
+    // 지역별 서브도메인 매핑 (활성 사이트만)
+    private static readonly Dictionary<string, string> RegionSubdomains = new()
     {
-        ["서울"] = "seoul", ["부산"] = "busan", ["대구"] = "daegu",
-        ["인천"] = "incheon", ["광주"] = "gwangju", ["대전"] = "daejeon",
-        ["울산"] = "ulsan", ["경기"] = "gyeonggi", ["강원"] = "gangwon",
-        ["충북"] = "chungbuk", ["충남"] = "chungnam",
-        ["전북"] = "jeonbuk", ["전남"] = "jeonnam",
-        ["경북"] = "gyeongbuk", ["경남"] = "gyeongnam", ["제주"] = "jeju",
-        ["안동"] = "andong", ["영주"] = "yeongju", ["봉화"] = "bonghwa",
-        ["예천"] = "yecheon", ["경산"] = "gyeongsan",
+        ["영주"] = "yeongju", ["안동"] = "andong", ["봉화"] = "bonghwa",
+        ["예천"] = "yecheon", ["경산"] = "gyeongsan", ["상주"] = "sangju",
+        ["문경"] = "mungyeong", ["영천"] = "yeongcheon", ["경주"] = "gyeongju",
+        ["포항"] = "pohang", ["김천"] = "gimcheon", ["구미"] = "gumi",
+        ["대구"] = "daegu", ["부산"] = "busan", ["울산"] = "ulsan",
+        ["창원"] = "changwon", ["진주"] = "jinju", ["청주"] = "cheongju",
+        ["전주"] = "jeonju", ["광주"] = "gwangju", ["서울"] = "seoul",
     };
 
     public CultureEncyCrawler(AppDbContext db)
@@ -37,30 +37,46 @@ public class CultureEncyCrawler : BaseCrawler, ICrawler
         {
             int totalItems = 0;
 
-            // 주소에서 지역명 추출
-            var regionKey = ExtractRegion(project.Address);
-            if (string.IsNullOrEmpty(regionKey))
-                return CrawlResult.Fail("주소에서 지역명을 추출할 수 없습니다.");
+            var (regionKey, subdomain) = ResolveRegion(project.Address);
+            if (string.IsNullOrEmpty(subdomain))
+                return CrawlResult.Fail($"주소에서 지역을 찾을 수 없습니다: {project.Address}");
 
-            // 지명유래 수집
-            var placeNames = await CollectPlaceNameOriginsAsync(regionKey, project.Address, ct);
+            var baseUrl = $"http://{subdomain}.grandculture.net/{subdomain}";
+
+            // 1. 지명유래 수집: "지명" 카테고리 검색
+            var dongName = ExtractDong(project.Address);
+            var placeNames = await SearchAndCollectAsync(
+                baseUrl, $"{dongName} 유래", "명칭 유래", ct);
+
             foreach (var pn in placeNames)
             {
-                pn.ProjectId = project.Id;
-                pn.Source = SiteName;
-                _db.PlaceNameOrigins.Add(pn);
+                _db.PlaceNameOrigins.Add(new PlaceNameOrigin
+                {
+                    ProjectId = project.Id,
+                    PlaceName = pn.title,
+                    Origin = pn.content,
+                    Source = SiteName
+                });
             }
             totalItems += placeNames.Count;
 
-            // 역사환경 수집
-            var historical = await CollectHistoricalAsync(regionKey, project.Address, ct);
-            foreach (var h in historical)
+            await DelayAsync(ct);
+
+            // 2. 역사환경 수집: 지역명 + "역사" 검색
+            var historicals = await SearchAndCollectAsync(
+                baseUrl, $"{regionKey} 역사", null, ct);
+
+            foreach (var h in historicals.Take(3))
             {
-                h.ProjectId = project.Id;
-                h.Source = SiteName;
-                _db.HistoricalEnvironments.Add(h);
+                _db.HistoricalEnvironments.Add(new HistoricalEnvironment
+                {
+                    ProjectId = project.Id,
+                    Section = "역사환경",
+                    Content = $"[{h.title}]\n{h.content}",
+                    Source = SiteName
+                });
             }
-            totalItems += historical.Count;
+            totalItems += Math.Min(historicals.Count, 3);
 
             await _db.SaveChangesAsync(ct);
             return CrawlResult.Ok(totalItems);
@@ -71,143 +87,159 @@ public class CultureEncyCrawler : BaseCrawler, ICrawler
         }
     }
 
-    private async Task<List<PlaceNameOrigin>> CollectPlaceNameOriginsAsync(
-        string regionKey, string address, CancellationToken ct)
+    /// <summary>
+    /// 검색 후 결과 페이지의 콘텐츠를 수집한다.
+    /// </summary>
+    private async Task<List<(string title, string content)>> SearchAndCollectAsync(
+        string baseUrl, string keyword, string? targetSection, CancellationToken ct)
     {
-        var results = new List<PlaceNameOrigin>();
-
-        if (!RegionMap.TryGetValue(regionKey, out var subdomain))
-            return results;
-
-        // 향토문화전자대전 지명유래 검색
-        var searchUrl = $"http://{subdomain}.grandculture.net/Contents?dataType=01&contents_id=";
+        var results = new List<(string title, string content)>();
 
         try
         {
-            var html = await GetWithRetryAsync(
-                $"http://{subdomain}.grandculture.net/Search?keyword={Uri.EscapeDataString(ExtractDong(address) + " 유래")}",
-                ct);
+            // 검색 실행
+            var searchUrl = $"{baseUrl}/search?collection=text" +
+                            $"&keyword={Uri.EscapeDataString(keyword)}&page=1";
 
+            var html = await GetWithRetryAsync(searchUrl, ct);
             var doc = new HtmlDocument();
             doc.LoadHtml(html);
 
-            var links = doc.DocumentNode.SelectNodes("//a[contains(@href, 'Contents')]");
+            // 검색 결과에서 링크 추출
+            var links = doc.DocumentNode.SelectNodes(
+                "//a[contains(@href, '/search/GC') or contains(@href, '/toc/GC')]");
+
             if (links == null) return results;
 
-            foreach (var link in links.Take(5)) // 상위 5건만
+            foreach (var link in links.Take(5))
             {
                 var href = link.GetAttributeValue("href", "");
                 if (string.IsNullOrEmpty(href)) continue;
 
-                var fullUrl = href.StartsWith("http")
+                // 상대 URL → 절대 URL
+                var articleUrl = href.StartsWith("http")
                     ? href
-                    : $"http://{subdomain}.grandculture.net{href}";
+                    : $"{baseUrl.TrimEnd('/')}{href}";
+
+                // toc URL로 변환 (검색 결과 URL → 콘텐츠 URL)
+                if (articleUrl.Contains("/search/GC"))
+                {
+                    var gcId = ExtractGcId(articleUrl);
+                    if (!string.IsNullOrEmpty(gcId))
+                        articleUrl = $"{baseUrl}/toc/{gcId}";
+                }
 
                 await DelayAsync(ct);
 
-                var contentHtml = await GetWithRetryAsync(fullUrl, ct);
-                var contentDoc = new HtmlDocument();
-                contentDoc.LoadHtml(contentHtml);
-
-                var titleNode = contentDoc.DocumentNode.SelectSingleNode("//h2[@class='title']")
-                    ?? contentDoc.DocumentNode.SelectSingleNode("//h1");
-                var bodyNode = contentDoc.DocumentNode.SelectSingleNode("//div[@class='content']")
-                    ?? contentDoc.DocumentNode.SelectSingleNode("//div[@id='content']");
-
-                if (titleNode != null && bodyNode != null)
+                try
                 {
-                    results.Add(new PlaceNameOrigin
+                    var articleHtml = await GetWithRetryAsync(articleUrl, ct);
+                    var articleDoc = new HtmlDocument();
+                    articleDoc.LoadHtml(articleHtml);
+
+                    // 제목 추출
+                    var titleNode = articleDoc.DocumentNode.SelectSingleNode("//h2")
+                        ?? articleDoc.DocumentNode.SelectSingleNode("//h1");
+                    var title = titleNode?.InnerText.Trim() ?? keyword;
+
+                    // 콘텐츠 추출
+                    string content;
+                    if (!string.IsNullOrEmpty(targetSection))
                     {
-                        PlaceName = titleNode.InnerText.Trim(),
-                        Origin = bodyNode.InnerText.Trim()
-                    });
+                        // 특정 섹션만 추출 (예: [명칭 유래])
+                        content = ExtractSection(articleDoc, targetSection);
+                    }
+                    else
+                    {
+                        // 전체 본문 추출
+                        content = ExtractFullContent(articleDoc);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(content) && content.Length > 20)
+                    {
+                        results.Add((title, content));
+                    }
                 }
+                catch { /* 개별 기사 실패 무시 */ }
             }
         }
-        catch { /* 검색 실패 시 빈 결과 */ }
+        catch { /* 검색 실패 */ }
 
         return results;
     }
 
-    private async Task<List<HistoricalEnvironment>> CollectHistoricalAsync(
-        string regionKey, string address, CancellationToken ct)
+    /// <summary>
+    /// 기사에서 특정 섹션 (예: [명칭 유래])의 텍스트를 추출한다.
+    /// </summary>
+    private static string ExtractSection(HtmlDocument doc, string sectionName)
     {
-        var results = new List<HistoricalEnvironment>();
-
-        if (!RegionMap.TryGetValue(regionKey, out var subdomain))
-            return results;
-
-        try
+        var body = doc.DocumentNode.InnerText;
+        var marker = $"[{sectionName}]";
+        var idx = body.IndexOf(marker, StringComparison.Ordinal);
+        if (idx < 0)
         {
-            var html = await GetWithRetryAsync(
-                $"http://{subdomain}.grandculture.net/Search?keyword={Uri.EscapeDataString(regionKey + " 역사")}",
-                ct);
-
-            var doc = new HtmlDocument();
-            doc.LoadHtml(html);
-
-            var links = doc.DocumentNode.SelectNodes("//a[contains(@href, 'Contents')]");
-            if (links == null) return results;
-
-            foreach (var link in links.Take(3))
-            {
-                var href = link.GetAttributeValue("href", "");
-                if (string.IsNullOrEmpty(href)) continue;
-
-                var fullUrl = href.StartsWith("http")
-                    ? href
-                    : $"http://{subdomain}.grandculture.net{href}";
-
-                await DelayAsync(ct);
-
-                var contentHtml = await GetWithRetryAsync(fullUrl, ct);
-                var contentDoc = new HtmlDocument();
-                contentDoc.LoadHtml(contentHtml);
-
-                var bodyNode = contentDoc.DocumentNode.SelectSingleNode("//div[@class='content']")
-                    ?? contentDoc.DocumentNode.SelectSingleNode("//div[@id='content']");
-
-                if (bodyNode != null)
-                {
-                    results.Add(new HistoricalEnvironment
-                    {
-                        Section = "역사환경",
-                        Content = bodyNode.InnerText.Trim()
-                    });
-                }
-            }
+            // 공백 없는 버전 시도
+            marker = $"[{sectionName.Replace(" ", "")}]";
+            idx = body.IndexOf(marker, StringComparison.Ordinal);
         }
-        catch { }
+        if (idx < 0) return string.Empty;
 
-        return results;
+        var start = idx + marker.Length;
+        // 다음 섹션 시작점 찾기
+        var nextSection = body.IndexOf('[', start + 1);
+        var end = nextSection > 0 ? nextSection : Math.Min(start + 2000, body.Length);
+
+        return body[start..end].Trim();
     }
 
-    private static string ExtractRegion(string address)
+    /// <summary>
+    /// 기사 전체 본문을 추출한다.
+    /// </summary>
+    private static string ExtractFullContent(HtmlDocument doc)
     {
-        // "경상북도 영주시 이산면" → "영주"
+        // 콘텐츠 영역 선택
+        var contentNode = doc.DocumentNode.SelectSingleNode("//div[@id='container']")
+            ?? doc.DocumentNode.SelectSingleNode("//div[contains(@class, 'content')]")
+            ?? doc.DocumentNode.SelectSingleNode("//article");
+
+        if (contentNode != null)
+        {
+            var text = contentNode.InnerText.Trim();
+            return text.Length > 3000 ? text[..3000] + "..." : text;
+        }
+
+        return string.Empty;
+    }
+
+    private static string? ExtractGcId(string url)
+    {
+        // URL에서 GC로 시작하는 ID 추출
+        var idx = url.IndexOf("GC", StringComparison.Ordinal);
+        if (idx < 0) return null;
+        var end = url.IndexOfAny(['?', '&', '/'], idx + 2);
+        return end > 0 ? url[idx..end] : url[idx..];
+    }
+
+    private static (string regionKey, string? subdomain) ResolveRegion(string address)
+    {
         var parts = address.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         foreach (var part in parts)
         {
             var cleaned = part.Replace("시", "").Replace("군", "").Replace("구", "");
-            if (RegionMap.ContainsKey(cleaned))
-                return cleaned;
+            if (RegionSubdomains.TryGetValue(cleaned, out var sub))
+                return (cleaned, sub);
         }
-        // 도 단위 매칭
-        if (address.Contains("경상북도") || address.Contains("경북")) return "경북";
-        if (address.Contains("경상남도") || address.Contains("경남")) return "경남";
-        if (address.Contains("전라북도") || address.Contains("전북")) return "전북";
-        if (address.Contains("전라남도") || address.Contains("전남")) return "전남";
-        if (address.Contains("충청북도") || address.Contains("충북")) return "충북";
-        if (address.Contains("충청남도") || address.Contains("충남")) return "충남";
-        return parts.Length > 1 ? parts[1].Replace("시", "").Replace("군", "") : "";
+        return ("", null);
     }
 
     private static string ExtractDong(string address)
     {
-        // "경상북도 영주시 이산면 신암리" → "이산면 신암리"
         var parts = address.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        return parts.Length >= 3
-            ? string.Join(" ", parts.Skip(2))
-            : address;
+        // "경상북도 영주시 이산면 신암리" → "이산면 신암리"
+        return parts.Length >= 4
+            ? string.Join(" ", parts.Skip(2).Take(2))
+            : parts.Length >= 3
+                ? string.Join(" ", parts.Skip(2))
+                : address;
     }
 }

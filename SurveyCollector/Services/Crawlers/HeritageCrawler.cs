@@ -1,17 +1,34 @@
-using HtmlAgilityPack;
+using System.Net.Http;
+using System.Xml.Linq;
 using SurveyCollector.Data;
 using SurveyCollector.Models;
+using SurveyCollector.Services;
 
 namespace SurveyCollector.Services.Crawlers;
 
 /// <summary>
-/// 국가문화유산포털 (heritage.go.kr) 크롤러
-/// 대상지 좌표 기준 반경 내 문화재 목록을 수집한다.
+/// 국가문화유산포털 크롤러
+/// KHS Open API (khs.go.kr)로 좌표 포함 문화재 목록을 가져온 후,
+/// 대상지 좌표 기준 반경 내 항목을 필터링한다. API 키 불필요.
 /// </summary>
 public class HeritageCrawler : BaseCrawler, ICrawler
 {
     private readonly AppDbContext _db;
     public string SiteName => "국가문화유산포털";
+
+    // KHS Open API (무인증)
+    private const string ListApiUrl = "http://www.khs.go.kr/cha/SearchKindOpenapiList.do";
+    private const string DetailApiUrl = "http://www.khs.go.kr/cha/SearchKindOpenapiDt.do";
+
+    // 경상북도 코드
+    private static readonly Dictionary<string, string> RegionCodes = new()
+    {
+        ["서울"] = "11", ["부산"] = "21", ["대구"] = "22", ["인천"] = "23",
+        ["광주"] = "24", ["대전"] = "25", ["울산"] = "26", ["세종"] = "29",
+        ["경기"] = "31", ["강원"] = "32", ["충북"] = "33", ["충남"] = "34",
+        ["전북"] = "35", ["전남"] = "36", ["경북"] = "37", ["경남"] = "38",
+        ["제주"] = "39",
+    };
 
     public HeritageCrawler(AppDbContext db)
     {
@@ -21,25 +38,58 @@ public class HeritageCrawler : BaseCrawler, ICrawler
     public async Task<CrawlResult> CollectAsync(SurveyProject project, CancellationToken ct = default)
     {
         if (!project.Latitude.HasValue || !project.Longitude.HasValue)
-            return CrawlResult.Fail("좌표 정보가 없습니다. 주소→좌표 변환을 먼저 실행하세요.");
+            return CrawlResult.Fail("좌표 정보가 없습니다.");
 
         try
         {
-            var items = await SearchHeritageNearbyAsync(
-                project.Latitude.Value, project.Longitude.Value,
-                project.SearchRadius, ct);
+            var lat = project.Latitude.Value;
+            var lng = project.Longitude.Value;
+            var radiusM = project.SearchRadius;
 
+            // 1. 지역 코드 추출
+            var regionCode = GetRegionCode(project.Address);
+
+            // 2. 해당 지역 전체 문화재 목록 가져오기 (좌표 포함)
+            var allItems = await FetchHeritageListAsync(regionCode, ct);
+
+            // 3. 반경 내 항목 필터링
+            var nearbyItems = allItems
+                .Where(item => item.lat != 0 && item.lng != 0)
+                .Select(item => new
+                {
+                    Item = item,
+                    Distance = GeocodingService.CalculateDistanceM(lat, lng, item.lat, item.lng)
+                })
+                .Where(x => x.Distance <= radiusM)
+                .OrderBy(x => x.Distance)
+                .ToList();
+
+            // 4. DB에 저장
             int seq = 1;
-            foreach (var item in items)
+            foreach (var entry in nearbyItems)
             {
-                item.ProjectId = project.Id;
-                item.Seq = seq++;
-                item.Source = SiteName;
-                _db.CulturalHeritages.Add(item);
-            }
-            await _db.SaveChangesAsync(ct);
+                var detail = await FetchHeritageDetailAsync(
+                    entry.Item.kdcd, entry.Item.asno, entry.Item.ctcd, ct);
 
-            return CrawlResult.Ok(items.Count);
+                _db.CulturalHeritages.Add(new CulturalHeritage
+                {
+                    ProjectId = project.Id,
+                    Seq = seq++,
+                    Name = entry.Item.name,
+                    Location = detail?.address ?? entry.Item.district,
+                    Era = detail?.era ?? "",
+                    DistanceM = entry.Distance,
+                    Category = entry.Item.designation,
+                    HeritageType = entry.Item.kdcd,
+                    Description = detail?.content ?? "",
+                    Source = SiteName
+                });
+
+                await DelayAsync(ct, 500);
+            }
+
+            await _db.SaveChangesAsync(ct);
+            return CrawlResult.Ok(nearbyItems.Count);
         }
         catch (Exception ex)
         {
@@ -47,53 +97,117 @@ public class HeritageCrawler : BaseCrawler, ICrawler
         }
     }
 
-    private async Task<List<CulturalHeritage>> SearchHeritageNearbyAsync(
-        double lat, double lng, int radiusM, CancellationToken ct)
+    private async Task<List<HeritageItem>> FetchHeritageListAsync(
+        string? regionCode, CancellationToken ct)
     {
-        var results = new List<CulturalHeritage>();
+        var items = new List<HeritageItem>();
+        int pageIndex = 1;
+        bool hasMore = true;
 
-        // 국가문화유산포털 검색 URL
-        // 위치 기반 검색: http://www.heritage.go.kr/heri/cul/culSelectRegionList.do
-        var url = $"https://www.heritage.go.kr/heri/cul/culSelectRegionList.do?" +
-                  $"pageNo=1&pageUnit=100&ccbaCtcd=&ccbaAsno=&ccbaLcto=&ccbaCpno=&ccbaKdcd=" +
-                  $"&ccbaCndt=&ccbaLcad=&s_kdcd=&s_ctcd=&ccbaCtcdNm=&ccbaAsnoNm=" +
-                  $"&ccbaLctoNm=&ccbaCpnoNm=&ccbaKdcdNm=";
-
-        try
+        while (hasMore)
         {
-            var html = await GetWithRetryAsync(url, ct);
-            var doc = new HtmlDocument();
-            doc.LoadHtml(html);
+            var url = $"{ListApiUrl}?pageUnit=100&pageIndex={pageIndex}";
+            if (!string.IsNullOrEmpty(regionCode))
+                url += $"&ccbaCtcd={regionCode}";
 
-            // 검색 결과 파싱 — 실제 사이트 구조에 맞게 조정 필요
-            var rows = doc.DocumentNode.SelectNodes("//table//tr[position()>1]");
-            if (rows == null) return results;
+            var xml = await GetWithRetryAsync(url, ct);
+            var doc = XDocument.Parse(xml);
+            var itemElements = doc.Descendants("item").ToList();
 
-            foreach (var row in rows)
+            if (itemElements.Count == 0)
             {
-                var cells = row.SelectNodes("td");
-                if (cells == null || cells.Count < 4) continue;
-
-                var heritage = new CulturalHeritage
-                {
-                    Name = cells[0].InnerText.Trim(),
-                    Category = cells[1].InnerText.Trim(),
-                    Location = cells[2].InnerText.Trim(),
-                    Era = cells[3].InnerText.Trim(),
-                    DistanceM = 0 // 좌표 기반 거리 계산 필요
-                };
-
-                results.Add(heritage);
+                hasMore = false;
+                break;
             }
 
-            await DelayAsync(ct);
-        }
-        catch (Exception)
-        {
-            // 크롤링 실패 시 빈 결과 반환 (상위에서 에러 처리)
-            throw;
+            foreach (var el in itemElements)
+            {
+                var cancelled = el.Element("ccbaCncl")?.Value;
+                if (cancelled == "Y") continue; // 해제된 문화재 제외
+
+                double.TryParse(el.Element("latitude")?.Value, out var lat);
+                double.TryParse(el.Element("longitude")?.Value, out var lng);
+
+                items.Add(new HeritageItem
+                {
+                    name = el.Element("ccbaMnm1")?.Value ?? "",
+                    designation = el.Element("ccmaName")?.Value ?? "",
+                    district = $"{el.Element("ccbaCtcdNm")?.Value} {el.Element("ccsiName")?.Value}".Trim(),
+                    lat = lat,
+                    lng = lng,
+                    kdcd = el.Element("ccbaKdcd")?.Value ?? "",
+                    asno = el.Element("ccbaAsno")?.Value ?? "",
+                    ctcd = el.Element("ccbaCtcd")?.Value ?? "",
+                });
+            }
+
+            pageIndex++;
+            await DelayAsync(ct, 500);
+
+            // 안전장치: 최대 50페이지
+            if (pageIndex > 50) break;
         }
 
-        return results;
+        return items;
+    }
+
+    private async Task<HeritageDetail?> FetchHeritageDetailAsync(
+        string kdcd, string asno, string ctcd, CancellationToken ct)
+    {
+        try
+        {
+            var url = $"{DetailApiUrl}?ccbaKdcd={kdcd}&ccbaAsno={asno}&ccbaCtcd={ctcd}";
+            var xml = await GetWithRetryAsync(url, ct);
+            var doc = XDocument.Parse(xml);
+            var item = doc.Descendants("item").FirstOrDefault();
+            if (item == null) return null;
+
+            return new HeritageDetail
+            {
+                address = item.Element("ccbaLcad")?.Value ?? "",
+                content = item.Element("content")?.Value ?? "",
+                era = item.Element("ccceName")?.Value ?? "",
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? GetRegionCode(string address)
+    {
+        foreach (var kv in RegionCodes)
+        {
+            if (address.Contains(kv.Key))
+                return kv.Value;
+        }
+        // 도 단위 매칭
+        if (address.Contains("경상북도")) return "37";
+        if (address.Contains("경상남도")) return "38";
+        if (address.Contains("전라북도")) return "35";
+        if (address.Contains("전라남도")) return "36";
+        if (address.Contains("충청북도")) return "33";
+        if (address.Contains("충청남도")) return "34";
+        return null;
+    }
+
+    private record HeritageItem
+    {
+        public string name { get; init; } = "";
+        public string designation { get; init; } = "";
+        public string district { get; init; } = "";
+        public double lat { get; init; }
+        public double lng { get; init; }
+        public string kdcd { get; init; } = "";
+        public string asno { get; init; } = "";
+        public string ctcd { get; init; } = "";
+    }
+
+    private record HeritageDetail
+    {
+        public string address { get; init; } = "";
+        public string content { get; init; } = "";
+        public string era { get; init; } = "";
     }
 }

@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(chmod +x \"K:/새 폴더 \\(5\\)/.claude/scripts/phase-gate.sh\")",
+      "Bash(ls -la \"K:/새 폴더 \\(5\\)/.claude/scripts/\")",
+      "Bash(bash .claude/scripts/phase-gate.sh check 00)",
+      "Bash(ls -la \"K:/새 폴더 \\(5\\)/.env\")",
+      "Bash(ls -la \"K:/새 폴더 \\(5\\)/.gitignore\")",
+      "Bash(claude mcp:*)"
+    ]
+  }
+}
